@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VER = "2.0"
+VER = "2.1"
 BY = "s4n"
 HERE = os.path.dirname(os.path.abspath(__file__))
 WLDIR = os.path.join(HERE, "wordlists")
@@ -57,7 +57,7 @@ TECH = [
     ("drupal", ("drupal.settings", "sites/default/files")),
     ("phpmyadmin", ("pmahomme", "phpmyadmin", "pma_username")),
     ("adminer", ("adminer.css", "adminer.php")),
-    ("jenkins", ("jenkins", "hudson")),
+    ("jenkins", ("jenkins", "hudson/", "hudson-")),
     ("grafana", ("grafana",)),
     ("kibana", ("kibana",)),
     ("elasticsearch", ("you know, for search",)),
@@ -139,9 +139,11 @@ def fetch(url, opt, timeout=None):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    handlers = [urllib.request.HTTPSHandler(context=ctx)]
-    if opt.proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": opt.proxy, "https": opt.proxy}))
+    proxy_map = {"http": opt.proxy, "https": opt.proxy} if opt.proxy else {}
+    handlers = [
+        urllib.request.HTTPSHandler(context=ctx),
+        urllib.request.ProxyHandler(proxy_map),
+    ]
     if not opt.follow:
         class NoRedir(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -182,8 +184,10 @@ def build_rec(url, st, h, body, final, ms):
         ln = int(h.get("content-length", ""))
     except Exception:
         ln = len(body)
+    parts = urllib.parse.urlsplit(url)
     return {
         "url": url,
+        "base": f"{parts.scheme}://{parts.netloc}",
         "status": st,
         "ms": ms,
         "len": ln,
@@ -219,13 +223,22 @@ def show(r, tag=""):
     say(" ".join(bits))
 
 
-def soft_match(rec, soft):
-    if not soft or rec["status"] != soft["status"]:
+def soft_match(rec, fps):
+    if not fps:
+        return False
+    soft = fps.get(rec.get("base")) if isinstance(fps, dict) else None
+    if not soft:
+        return False
+    if rec["status"] != soft["status"]:
         return False
     span = max(24, soft["len"] * 0.10)
     if abs(rec["len"] - soft["len"]) <= span and rec["title"] == soft["title"]:
         return True
-    return rec["sig"] == soft["sig"]
+    if rec["sig"] == soft["sig"]:
+        return True
+    if soft.get("loc") and rec["loc"] == soft["loc"]:
+        return True
+    return False
 
 
 def soft_fp(base, opt):
@@ -233,7 +246,14 @@ def soft_fp(base, opt):
     st, h, body, final = fetch(base.rstrip("/") + "/" + tok, opt)
     if st is None:
         return None
-    return {"status": st, "len": len(body), "title": title_of(body), "sig": body_sig(body)}
+    fp = {
+        "status": st,
+        "len": len(body),
+        "title": title_of(body),
+        "sig": body_sig(body),
+        "loc": h.get("location", ""),
+    }
+    return fp
 
 
 def probe(url, opt, tag=""):
@@ -299,14 +319,20 @@ def run_subs(opt):
         opt.wild = None
     opt.total = len(opt.words)
     bases = []
-    with cf.ThreadPoolExecutor(max_workers=opt.threads) as ex:
-        for f in cf.as_completed([ex.submit(sub_hit, w, opt) for w in opt.words]):
-            r = f.result()
-            if r:
-                u = urllib.parse.urlsplit(r["url"])
-                base = f"{u.scheme}://{u.netloc}"
-                if base not in bases:
-                    bases.append(base)
+    try:
+        with cf.ThreadPoolExecutor(max_workers=opt.threads) as ex:
+            for f in cf.as_completed([ex.submit(sub_hit, w, opt) for w in opt.words]):
+                r = f.result()
+                if r:
+                    u = urllib.parse.urlsplit(r["url"])
+                    base = f"{u.scheme}://{u.netloc}"
+                    if base not in bases:
+                        bases.append(base)
+    except KeyboardInterrupt:
+        say(f"\n{C.R}[!]{C.X} stopping. {len(bases)} hosts, {len(opt.results)} rows kept")
+        save(opt)
+        save_state(opt.seen)
+        sys.exit(130)
     say(f"{C.D}  -- {len(bases)} live hosts, {opt.done} names tried{C.X}")
     return bases
 
@@ -342,16 +368,26 @@ def run_paths(opt, bases, words):
     say(f"{C.Y}[*]{C.X} fuzzing {len(tasks)} paths on {len(bases)} host(s), {opt.threads} threads")
 
     if opt.soft:
-        fps = []
+        fps = {}
         for b in bases:
             fp = soft_fp(b, opt)
             if fp:
-                fps.append(fp)
-                say(f"{C.D}   soft404 fingerprint on {b}: {fp['status']} / {hln(fp['len'])}{C.X}")
+                fps[b] = fp
+                note = f", -> {fp['loc'][:30]}" if fp.get("loc") else ""
+                say(f"{C.D}   soft404 fingerprint on {b}: {fp['status']} / {hln(fp['len'])}{note}{C.X}")
         opt.softfp = fps or None
+    else:
+        opt.softfp = None
 
-    with cf.ThreadPoolExecutor(max_workers=opt.threads) as ex:
-        hits = [f.result() for f in cf.as_completed([ex.submit(probe, t, opt) for t in tasks])]
+    try:
+        with cf.ThreadPoolExecutor(max_workers=opt.threads) as ex:
+            futs = [ex.submit(probe, t, opt) for t in tasks]
+            hits = [f.result() for f in cf.as_completed(futs)]
+    except KeyboardInterrupt:
+        say(f"\n{C.R}[!]{C.X} alright alright, stopping. {len(opt.results)} rows kept")
+        save(opt)
+        save_state(opt.seen)
+        sys.exit(130)
 
     if opt.recursion:
         extra = []
@@ -361,9 +397,16 @@ def run_paths(opt, bases, words):
         extra = [u for u in dict.fromkeys(extra) if u not in opt.seen][: opt.maxcrawl]
         if extra:
             say(f"{C.Y}[*]{C.X} following {len(extra)} links off the hits, one level only")
-            with cf.ThreadPoolExecutor(max_workers=opt.threads) as ex:
-                for f in cf.as_completed([ex.submit(probe, u, opt, "link") for u in extra]):
-                    f.result()
+            try:
+                with cf.ThreadPoolExecutor(max_workers=opt.threads) as ex:
+                    futs = [ex.submit(probe, u, opt, "link") for u in extra]
+                    for f in cf.as_completed(futs):
+                        f.result()
+            except KeyboardInterrupt:
+                say(f"\n{C.R}[!]{C.X} stopping crawl. {len(opt.results)} rows kept")
+                save(opt)
+                save_state(opt.seen)
+                sys.exit(130)
         else:
             say(f"{C.D}   nothing worth crawling further{C.X}")
 
@@ -376,25 +419,29 @@ def get_text(url, opt, timeout=20):
 def passive_subs(domain, opt):
     say(f"{C.Y}[*]{C.X} asking the internet about {domain}")
     found = set()
-    crt = get_text(f"https://crt.sh/?q=%25.{domain}&output=json", opt)
     try:
+        crt = get_text(f"https://crt.sh/?q=%25.{domain}&output=json", opt)
         for row in json.loads(crt or "[]"):
             for n in str(row.get("name_value", "")).split("\n"):
                 found.add(n.strip().lower())
+        say(f"{C.D}   crt.sh: {len(found)}{C.X}")
     except Exception:
-        pass
-    cs = get_text(f"https://api.certspotter.com/v1/issuances?domain={domain}"
-                  f"&include_subdomains=true&expand=dns_names", opt)
+        say(f"{C.D}   crt.sh shit itself, moving on{C.X}")
     try:
+        cs = get_text(f"https://api.certspotter.com/v1/issuances?domain={domain}"
+                      f"&include_subdomains=true&expand=dns_names", opt)
         for row in json.loads(cs or "[]"):
             for n in row.get("dns_names") or []:
                 found.add(str(n).strip().lower())
     except Exception:
         pass
-    ht = get_text(f"https://api.hackertarget.com/hostsearch/?q={domain}", opt)
-    for line in ht.splitlines():
-        if "," in line:
-            found.add(line.split(",")[0].strip().lower())
+    try:
+        ht = get_text(f"https://api.hackertarget.com/hostsearch/?q={domain}", opt)
+        for line in ht.splitlines():
+            if "," in line:
+                found.add(line.split(",")[0].strip().lower())
+    except Exception:
+        pass
 
     names = set()
     for n in found:
@@ -485,19 +532,23 @@ def save(opt):
         return
     rows = [clean(r) for r in opt.results]
     ext = os.path.splitext(opt.output)[1].lower()
-    if ext == ".json":
-        with open(opt.output, "w") as f:
-            json.dump(rows, f, indent=2)
-    elif ext == ".csv":
-        with open(opt.output, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            w.writeheader()
-            w.writerows(rows)
-    else:
-        with open(opt.output, "w") as f:
-            for r in rows:
-                f.write(f"[{r['status']}] {r['url']}  {r['title']}  "
-                        f"form={r['login']}  tech={','.join(r['tech'])}\n")
+    try:
+        if ext == ".json":
+            with open(opt.output, "w") as f:
+                json.dump(rows, f, indent=2)
+        elif ext == ".csv":
+            with open(opt.output, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+                w.writerows(rows)
+        else:
+            with open(opt.output, "w") as f:
+                for r in rows:
+                    f.write(f"[{r['status']}] {r['url']}  {r['title']}  "
+                            f"form={r['login']}  tech={','.join(r['tech'])}\n")
+    except Exception as e:
+        say(f"{C.R}[!]{C.X} couldn't write {opt.output}: {e}")
+        return
     say(f"{C.G}[+]{C.X} saved {len(rows)} rows -> {opt.output}")
 
 
@@ -543,8 +594,12 @@ def make_report(opt, path):
                 f"{r['server']} | {r['ms']} |"
             )
         out = "\n".join(lines) + "\n"
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(out)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(out)
+    except Exception as e:
+        say(f"{C.R}[!]{C.X} report died: {e}")
+        return
     say(f"{C.G}[+]{C.X} report written -> {path}")
 
 
