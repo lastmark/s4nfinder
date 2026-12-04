@@ -3,7 +3,8 @@
 subdomain + path hunter for admin panels. pure stdlib python, no pip shit.
 (subdomain + path dozarawa bo dozinaway admin panel. stdlib pip w bazmw razmi nawe
 ## run
-
+    git clone https://github.com/lastmark/s4nfinder
+    cd s4nfinder
     python3 adminfinder.py (run krdn ba auto ashtwani larey cli run kay)
 
 walks you through it. or straight from the cli:
